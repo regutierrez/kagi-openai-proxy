@@ -130,6 +130,7 @@ func New(settings config.Settings) *Proxy {
 	mux.HandleFunc("GET /health", p.health)
 	mux.HandleFunc("GET /v1/models", p.listModels)
 	mux.HandleFunc("POST /v1/chat/completions", p.chatCompletions)
+	mux.HandleFunc("POST /v1/responses", p.responses)
 	mux.HandleFunc("POST /v1/ask", p.ask)
 	mux.HandleFunc("/", p.notFound)
 	p.handler = hostAllowList(settings.AllowedHosts, mux)
@@ -246,7 +247,7 @@ func (p *Proxy) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-var knownRoutes = map[string]string{"/health": "GET, HEAD", "/v1/models": "GET, HEAD", "/v1/chat/completions": "POST", "/v1/ask": "POST"}
+var knownRoutes = map[string]string{"/health": "GET, HEAD", "/v1/models": "GET, HEAD", "/v1/chat/completions": "POST", "/v1/responses": "POST", "/v1/ask": "POST"}
 
 // notFound answers unrouted requests: 405 for a known path with the wrong method, else 404.
 func (p *Proxy) notFound(w http.ResponseWriter, r *http.Request) {
@@ -383,6 +384,11 @@ func (p *Proxy) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	catalog, staleReason := p.catalog.get(context.WithoutCancel(r.Context()))
+	tools, terr := translate.ParseTools(body)
+	if terr != nil {
+		writeError(w, terr)
+		return
+	}
 	var responseModel string
 	var spec translate.ModelSpec
 	if chat.Model == "" {
@@ -416,6 +422,7 @@ func (p *Proxy) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			contextWindow = info.ContextWindow
 		}
 	}
+	chat.Messages = translate.WithToolPrompt(chat.Messages, tools)
 	content := translate.Flatten(chat.Messages, contextWindow)
 
 	switch p.acquireSlot(r.Context()) {
@@ -442,6 +449,10 @@ func (p *Proxy) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Kagi-Thread", runner.conversationUUID)
 
 	formatter := translate.ChunkFormatter{ID: newCompletionID(), Created: time.Now().Unix(), Model: responseModel}
+	if len(tools) > 0 {
+		p.respondWithTools(w, r, runner, formatter, chat.Stream, chat.IncludeUsage, tools)
+		return
+	}
 	if chat.Stream {
 		p.stream(w, r, runner, formatter, chat.IncludeUsage)
 		return
